@@ -3,7 +3,6 @@ use rocket::http::Header;
 use rocket::request::{FromRequest, Outcome};
 use rocket::serde::json::Json;
 use mongodb::bson::{doc, Bson, DateTime, Document};
-use sha2::{Digest, Sha256};
 use crate::services::db_service;
 use crate::utils::response::ApiResponse;
 use crate::{Result, Error};
@@ -53,28 +52,13 @@ impl<'r> FromRequest<'r> for EdgeOneRequest<'r> {
     type Error = std::convert::Infallible;
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let single = |name: &'static str| {
-            let mut values = request.headers().get(name);
-            let value = values.next()?;
-            values.next().is_none().then_some(value)
-        };
-        let id = (|| {
-            let id = single("EO-Log-UUID")?;
-            if id.is_empty() || id.len() > 20 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            let supplied = single("X-Space-EdgeOne-Origin-Secret")?;
-            let secret = std::env::var("QQ_EDGEONE_ORIGIN_SECRET").ok()?;
-            if secret.len() != 64 || !secret.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || supplied.len() != 64
-            {
-                return None;
-            }
-            let difference = Sha256::digest(supplied).iter()
-                .zip(Sha256::digest(secret).iter())
-                .fold(0u8, |difference, (a, b)| difference | (a ^ b));
-            (difference == 0).then_some(id)
-        })();
+        let mut values = request.headers().get("EO-Log-UUID");
+        let id = values.next().filter(|id| {
+            values.next().is_none()
+                && !id.is_empty()
+                && id.len() <= 20
+                && id.bytes().all(|byte| byte.is_ascii_digit())
+        });
         Outcome::Success(Self(id))
     }
 }
