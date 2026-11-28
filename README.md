@@ -198,6 +198,14 @@ gc_cooldown_secs = 30           # GC 最小间隔（秒），避免频繁触发�
 - `SPACE_API_EMAIL__PASSWORD` 覆盖 configuration `[email] password`
 - `SPACE_API_MEMORY__THRESHOLD_MB` 覆盖 configuration `[memory] threshold_mb`
 
+### QQ 临时代码兑换
+
+`GET /user/get?code=…` 的码自签发起有效 10 分钟。首次兑换原子地标记为已消费，服务在启动时为 `temp_codes.expires_at`（BSON Date）创建 TTL 索引，MongoDB 用户须有建索引权限。TTL 删除可能延迟，兑换接口仍检查截止时间。旧版字符串记录不适用 TTL，历史记录需单独清理；更新时仍在流转的旧码需要重新登录。
+
+EdgeOne 重放默认关闭。启用时，生成独立的 32 字节随机密钥（64 位十六进制），设为服务端 `QQ_EDGEONE_ORIGIN_SECRET`，并在 EdgeOne 针对 `/user/get` 的 HTTPS 回源规则中用 **Set**（不是 Add）将 `X-Space-EdgeOne-Origin-Secret` 覆盖为同一个值。不要记录或回显这个头。只在可信入口阻止客户端控制回源 `EO-LOG-UUID` 时启用；服务不接受其他 CDN 头作为重放凭据。
+
+同一个码和同一个可信 `EO-LOG-UUID` 只在首次消费后的 10 秒内、且码未到期时返回原结果。重复请求不续期；EdgeOne 若为重试分配不同 ID，仍会拒绝兑换。兑换响应使用 `Cache-Control: no-store`，也应在 CDN 为该路径明确禁用缓存。
+
 ### 内存管理功能
 
 Space API 集成了智能内存管理系统，具备以下特性：

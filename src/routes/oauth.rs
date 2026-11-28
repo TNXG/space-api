@@ -4,7 +4,7 @@ use crate::config::settings::Config;
 use crate::services::oauth_service::OAuthService;
 use crate::utils::response::ApiResponse;
 use crate::Result;
-use mongodb::bson::doc;
+use mongodb::bson::{doc, DateTime};
 use crate::services::db_service;
 use rocket::response::Redirect;
 use rocket::serde::json::serde_json;
@@ -145,7 +145,7 @@ async fn qq_callback(
         let mut buf = [0u8; 32];
         rand::rng().fill_bytes(&mut buf);
         let temp_code = buf.encode_hex::<String>();
-        let expires_at = (now + Duration::minutes(10)).to_rfc3339();
+        let expires_at = DateTime::from_millis((now + Duration::minutes(10)).timestamp_millis());
 
         let temp_doc = doc! {
             "code": &temp_code,

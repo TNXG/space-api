@@ -1,6 +1,9 @@
-use rocket::{Route, get, routes};
+use rocket::{get, routes, Request, Responder, Route};
+use rocket::http::Header;
+use rocket::request::{FromRequest, Outcome};
 use rocket::serde::json::Json;
-use mongodb::bson::{doc, Bson};
+use mongodb::bson::{doc, Bson, DateTime, Document};
+use sha2::{Digest, Sha256};
 use crate::services::db_service;
 use crate::utils::response::ApiResponse;
 use crate::{Result, Error};
@@ -37,59 +40,123 @@ async fn user_info(
     }
 }
 
-// 兼容 Nitro: GET /user/get?code= 临时代码换取用户信息
-#[get("/get?<code>")]
-async fn user_get(code: Option<&str>) -> Result<Json<ApiResponse<serde_json::Value>>> {
-    let code = code.ok_or_else(|| Error::BadRequest("Temporary code is required".into()))?;
+#[derive(Responder)]
+struct ExchangeResponse(
+    Result<Json<ApiResponse<serde_json::Value>>>,
+    Header<'static>,
+);
 
-    // 查找未使用的临时代码
-    let temp_opt = db_service::find_one("temp_codes", doc! { "code": code, "used": false }).await?;
-    let temp = temp_opt.ok_or_else(|| Error::NotFound("Invalid or expired temporary code".into()))?;
+struct EdgeOneRequest<'r>(Option<&'r str>);
 
-    // 过期校验
-    if let Some(Bson::String(expires_at)) = temp.get("expires_at") {
-        if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(expires_at) {
-            if chrono::Utc::now() > exp.with_timezone(&chrono::Utc) {
-                return Err(Error::Gone("Temporary code has expired".into()));
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for EdgeOneRequest<'r> {
+    type Error = std::convert::Infallible;
+
+    async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let single = |name: &'static str| {
+            let mut values = request.headers().get(name);
+            let value = values.next()?;
+            values.next().is_none().then_some(value)
+        };
+        let id = (|| {
+            let id = single("EO-Log-UUID")?;
+            if id.is_empty() || id.len() > 20 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
             }
-        }
+            let supplied = single("X-Space-EdgeOne-Origin-Secret")?;
+            let secret = std::env::var("QQ_EDGEONE_ORIGIN_SECRET").ok()?;
+            if secret.len() != 64 || !secret.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || supplied.len() != 64
+            {
+                return None;
+            }
+            let difference = Sha256::digest(supplied).iter()
+                .zip(Sha256::digest(secret).iter())
+                .fold(0u8, |difference, (a, b)| difference | (a ^ b));
+            (difference == 0).then_some(id)
+        })();
+        Outcome::Success(Self(id))
     }
+}
 
-    // 获取 openid
-    let openid = match temp.get("qq_openid") {
-        Some(Bson::String(s)) => s.clone(),
-        _ => return Err(Error::Internal("Malformed temp code record".into())),
-    };
+#[get("/get?<code>")]
+async fn user_get(code: Option<&str>, edgeone: EdgeOneRequest<'_>) -> ExchangeResponse {
+    ExchangeResponse(exchange_code(code, edgeone.0).await, Header::new("Cache-Control", "no-store"))
+}
 
-    // 获取用户
-    let user_doc_opt = db_service::find_one("users", doc! { "qq_openid": &openid }).await?;
-    let user_doc = user_doc_opt.ok_or_else(|| Error::NotFound("User not found".into()))?;
+const EXCHANGE_MESSAGE: &str = "User information retrieved successfully";
 
-    // 删除临时代码（一次性）
-    let _ = db_service::delete_one("temp_codes", doc! { "code": code }).await?;
-
-    // 构造返回
-    let user_id = match user_doc.get("_id") {
+async fn exchange_code(
+    code: Option<&str>,
+    edgeone_id: Option<&str>,
+) -> Result<Json<ApiResponse<serde_json::Value>>> {
+    let code = code.ok_or_else(|| Error::BadRequest("Temporary code is required".into()))?;
+    let db = db_service::get_db().await?;
+    let codes = db.lock().await.collection::<Document>("temp_codes");
+    let invalid = || Error::NotFound("Invalid or expired temporary code".into());
+    let db_error = |error: mongodb::error::Error| Error::Database(error.to_string());
+    let temp = codes.find_one(doc! { "code": code }).await.map_err(db_error)?.ok_or_else(invalid)?;
+    if !matches!(temp.get_bool("used"), Ok(false)) {
+        return replay_response(&temp, edgeone_id, DateTime::now()).ok_or_else(invalid);
+    }
+    let expires_at = temp.get_datetime("expires_at").map_err(|_| invalid())?;
+    if *expires_at <= DateTime::now() {
+        return Err(Error::Gone("Temporary code has expired".into()));
+    }
+    let openid = temp.get_str("qq_openid")
+        .map_err(|_| Error::Internal("Malformed temp code record".into()))?;
+    let user = db_service::find_one("users", doc! { "qq_openid": openid }).await?
+        .ok_or_else(|| Error::NotFound("User not found".into()))?;
+    let user_id = match user.get("_id") {
         Some(Bson::ObjectId(oid)) => oid.to_hex(),
-        _ => "".to_string(),
+        _ => String::new(),
     };
-    let nickname = user_doc.get_str("nickname").unwrap_or("").to_string();
-    let avatar = user_doc.get_str("avatar").ok().map(|s| s.to_string());
-    let gender = user_doc.get_str("gender").ok().map(|s| s.to_string());
-    let created_at = user_doc.get_str("created_at").unwrap_or("").to_string();
-    let updated_at = user_doc.get_str("updated_at").unwrap_or("").to_string();
-
     let data = serde_json::json!({
         "user_id": user_id,
         "qq_openid": openid,
-        "nickname": nickname,
-        "avatar": avatar,
-        "gender": gender,
-        "created_at": created_at,
-        "updated_at": updated_at,
+        "nickname": user.get_str("nickname").unwrap_or(""),
+        "avatar": user.get_str("avatar").ok(),
+        "gender": user.get_str("gender").ok(),
+        "created_at": user.get_str("created_at").unwrap_or(""),
+        "updated_at": user.get_str("updated_at").unwrap_or(""),
     });
+    let now = DateTime::now();
+    if *expires_at <= now {
+        return Err(Error::Gone("Temporary code has expired".into()));
+    }
+    let key = doc! { "_id": temp.get("_id").ok_or_else(invalid)?.clone() };
+    let mut filter = key.clone();
+    filter.extend(doc! { "used": false, "expires_at": { "$gt": now } });
+    let mut consumed = doc! { "used": true };
+    if let Some(id) = edgeone_id {
+        consumed.extend(doc! { "edgeone_request_id": id, "exchange_response": data.to_string() });
+    }
+    let update = doc! { "$set": consumed, "$currentDate": { "consumed_at": true } };
+    if codes.update_one(filter, update).await.map_err(db_error)?.modified_count == 1 {
+        return Ok(ApiResponse::success(data, EXCHANGE_MESSAGE));
+    }
+    // A concurrent winner may already have stored the response for this exact request.
+    let winner = codes.find_one(key).await.map_err(db_error)?.ok_or_else(invalid)?;
+    replay_response(&winner, edgeone_id, DateTime::now()).ok_or_else(invalid)
+}
 
-    Ok(ApiResponse::success(data, "User information retrieved successfully"))
+fn replay_response(
+    temp: &Document,
+    edgeone_id: Option<&str>,
+    now: DateTime,
+) -> Option<Json<ApiResponse<serde_json::Value>>> {
+    let id = edgeone_id?;
+    let consumed_at = temp.get_datetime("consumed_at").ok()?;
+    let age = now.timestamp_millis().checked_sub(consumed_at.timestamp_millis())?;
+    if !temp.get_bool("used").ok()?
+        || temp.get_str("edgeone_request_id").ok()? != id
+        || *temp.get_datetime("expires_at").ok()? <= now
+        || !(0..10_000).contains(&age)
+    {
+        return None;
+    }
+    let data = serde_json::from_str(temp.get_str("exchange_response").ok()?).ok()?;
+    Some(ApiResponse::success(data, EXCHANGE_MESSAGE))
 }
 
 pub fn routes() -> Vec<Route> {

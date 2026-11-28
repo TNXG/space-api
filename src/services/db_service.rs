@@ -4,8 +4,8 @@ use chrono::Utc;
 use log::info;
 use mongodb::{
     bson::{doc, Bson, Document},
-    options::{ClientOptions, ServerApi, ServerApiVersion},
-    Client, Database,
+    options::{ClientOptions, IndexOptions, ServerApi, ServerApiVersion},
+    Client, Database, IndexModel,
 };
 use once_cell::sync::OnceCell;
 use std::sync::Arc;
@@ -56,6 +56,17 @@ pub async fn initialize_db(config: &MongoConfig) -> Result<Client> {
         .run_command(doc! { "ping": 1 })
         .await
         .map_err(|e| Error::Database(e.to_string()))?;
+
+    database
+        .collection::<Document>("temp_codes")
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "expires_at": 1 })
+                .options(IndexOptions::builder().expire_after(std::time::Duration::ZERO).build())
+                .build(),
+        )
+        .await
+        .map_err(|e| Error::Database(format!("Failed to create temporary code TTL index: {e}")))?;
 
     info!("成功连接到MongoDB数据库");
 
